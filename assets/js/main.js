@@ -272,9 +272,7 @@ const renderGitHubHeatmapFromData = (weeks) => {
   const cells = [];
 
   if (!Array.isArray(weeks) || weeks.length === 0) {
-    const fallback = document.createElement("span");
-    fallback.className = "skills__github-cell level-0";
-    githubHeatmap.replaceChildren(fallback);
+    githubHeatmap.replaceChildren();
     return;
   }
 
@@ -283,11 +281,18 @@ const renderGitHubHeatmapFromData = (weeks) => {
     if (!Array.isArray(days)) continue;
 
     for (const day of days) {
+      const cell = document.createElement("span");
+      if (day.empty) {
+        cell.className = "skills__github-cell is-empty";
+        cell.setAttribute("aria-hidden", "true");
+        cells.push(cell);
+        continue;
+      }
+
       const count = Number(day.count || 0);
       const level = getContributionLevel(count);
-      const cell = document.createElement("span");
       cell.className = `skills__github-cell level-${level}`;
-      cell.title = `${day.date || "unknown"}: ${count} contributions`;
+      cell.title = `${day.date}: ${count} contributions`;
       cells.push(cell);
     }
   }
@@ -296,150 +301,94 @@ const renderGitHubHeatmapFromData = (weeks) => {
 };
 
 const getGitHubContributionsUrl = (username, year) => {
-  const from = `${year}-01-01`;
-  const to = `${year}-12-31`;
-  return `https://r.jina.ai/http://https://github.com/users/${username}/contributions?from=${from}&to=${to}`;
+  const url = new URL(
+    `https://github-contributions-api.jogruber.de/v4/${encodeURIComponent(username)}`,
+  );
+  url.searchParams.set("y", String(year));
+  return url;
 };
 
-const parseContributionMarkdown = (markdown, year) => {
-  const text = String(markdown || "");
-  const totalMatch = text.match(/##\s*([\d,]+)\s+contributions?\s+in\s+\d{4}/i);
-  const total = totalMatch ? Number(totalMatch[1].replace(/,/g, "")) : 0;
-  const countMap = new Map();
-
-  const dayPattern =
-    /(No contributions on|([0-9]+)\s+contributions? on)\s+([A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th))/g;
-  let match;
-
-  while ((match = dayPattern.exec(text)) !== null) {
-    const label = match[3];
-    const monthName = label.replace(/\s+\d+(?:st|nd|rd|th)$/i, "");
-    const dayNumber = Number.parseInt(label.match(/\d+/)[0], 10);
-    const date = new Date(`${year} ${monthName} ${dayNumber}`);
-
-    if (Number.isNaN(date.getTime())) continue;
-
-    const normalizedDate = date.toISOString().slice(0, 10);
-    const count = match[2] ? Number(match[2]) : 0;
-    countMap.set(normalizedDate, count);
+const normalizeGitHubData = (data, year) => {
+  const total = Number(data?.total?.[year]);
+  if (
+    !Number.isFinite(total) ||
+    total < 0 ||
+    !Array.isArray(data?.contributions)
+  ) {
+    throw new Error("The contribution API returned an invalid response.");
   }
 
-  const daily = [];
-  const start = new Date(`${year}-01-01T00:00:00Z`);
-  const end = new Date(`${year}-12-31T00:00:00Z`);
+  const days = data.contributions
+    .filter(
+      (day) =>
+        typeof day?.date === "string" && day.date.startsWith(`${year}-`),
+    )
+    .map((day) => {
+      const count = Number(day.count);
+      if (!Number.isFinite(count) || count < 0) {
+        throw new Error(
+          `The contribution API returned an invalid count for ${day.date}.`,
+        );
+      }
+      return { date: day.date, count };
+    })
+    .sort((a, b) => a.date.localeCompare(b.date));
 
-  for (
-    let cursor = new Date(start);
-    cursor <= end;
-    cursor.setUTCDate(cursor.getUTCDate() + 1)
-  ) {
-    const iso = cursor.toISOString().slice(0, 10);
-    daily.push({
-      date: iso,
-      count: Number(countMap.get(iso) || 0),
+  const expectedDayCount =
+    (Date.UTC(year + 1, 0, 1) - Date.UTC(year, 0, 1)) / 86400000;
+  if (days.length !== expectedDayCount) {
+    throw new Error(`The contribution API returned incomplete data for ${year}.`);
+  }
+
+  days.forEach((day, index) => {
+    const expectedDate = new Date(Date.UTC(year, 0, index + 1))
+      .toISOString()
+      .slice(0, 10);
+    if (day.date !== expectedDate) {
+      throw new Error(
+        `The contribution API returned an invalid date for ${year}.`,
+      );
+    }
+  });
+
+  const mondayFirstOffset =
+    (new Date(Date.UTC(year, 0, 1)).getUTCDay() + 6) % 7;
+  const calendarDays = [...Array(mondayFirstOffset).fill(null), ...days];
+  while (calendarDays.length % 7 !== 0) calendarDays.push(null);
+
+  const weeks = [];
+  for (let i = 0; i < calendarDays.length; i += 7) {
+    weeks.push({
+      contributionDays: calendarDays
+        .slice(i, i + 7)
+        .map((day) => day || { empty: true }),
     });
   }
 
-  const weeks = [];
-  for (let i = 0; i < daily.length; i += 7) {
-    weeks.push({ contributionDays: daily.slice(i, i + 7) });
-  }
-
   return { total, weeks };
 };
 
-const parseGitHubContributionPage = (htmlOrMarkdown, year) => {
-  if (!htmlOrMarkdown) return { total: 0, weeks: [] };
-
-  const text = String(htmlOrMarkdown);
-  if (text.includes("##") || text.includes("contributions in")) {
-    return parseContributionMarkdown(text, year);
-  }
-
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(text, "text/html");
-  const titleNode = doc.querySelector("#js-contribution-activity-description");
-  const titleText = titleNode ? titleNode.textContent.trim() : "";
-  const totalMatch = titleText.match(/(\d[\d,]*)/);
-  const total = totalMatch ? Number(totalMatch[1].replace(/,/g, "")) : 0;
-
-  const rects = Array.from(
-    doc.querySelectorAll(".js-calendar-graph rect[data-date]"),
-  );
-  if (!rects.length) {
-    return { total, weeks: [] };
-  }
-
-  const days = rects
-    .map((rect) => {
-      const date = rect.getAttribute("data-date") || rect.dataset.date;
-      const count = Number(
-        rect.getAttribute("data-count") || rect.dataset.count || 0,
-      );
-
-      if (!date) return null;
-      return { date, count };
-    })
-    .filter(Boolean)
-    .sort((a, b) => new Date(a.date) - new Date(b.date));
-
-  const weeks = [];
-  for (let i = 0; i < days.length; i += 7) {
-    weeks.push({ contributionDays: days.slice(i, i + 7) });
-  }
-
-  return { total, weeks };
-};
-
-const normalizeGitHubData = (data) => {
-  if (!data) return { total: 0, weeks: [] };
-
-  if (Array.isArray(data.weeks)) {
-    return {
-      total: Number(data.total || data.totalContributions || 0),
-      weeks: data.weeks,
-    };
-  }
-
-  if (Array.isArray(data.contributions)) {
-    const contributions = data.contributions.map((item) => ({
-      date: item.date || item.day || item.created_at,
-      count: Number(item.count || item.contributionCount || 0),
-    }));
-
-    const weeks = [];
-    const ordered = [...contributions].sort(
-      (a, b) => new Date(a.date) - new Date(b.date),
-    );
-
-    for (let i = 0; i < ordered.length; i += 7) {
-      weeks.push({ contributionDays: ordered.slice(i, i + 7) });
-    }
-
-    return {
-      total: Number(data.total || data.totalContributions || 0),
-      weeks,
-    };
-  }
-
-  return { total: 0, weeks: [] };
-};
-
+let githubRequestId = 0;
 const updateGitHubCard = async (year) => {
   if (!githubTitle || !githubMainYearButton) return;
 
   githubMainYearButton.textContent = year;
   githubTitle.innerHTML = `Loading contributions in <span>${year}</span>`;
+  githubHeatmap?.setAttribute("aria-busy", "true");
+  githubHeatmap?.replaceChildren();
 
   githubYearButtons.forEach((button) => {
     const isActive = Number(button.textContent.trim()) === Number(year);
     button.classList.toggle("active", isActive);
   });
 
+  const requestId = ++githubRequestId;
+
   try {
     const response = await fetch(
       getGitHubContributionsUrl(githubUsername, year),
       {
+        headers: { Accept: "application/json" },
         cache: "no-store",
       },
     );
@@ -448,21 +397,28 @@ const updateGitHubCard = async (year) => {
       throw new Error(`Request failed with status ${response.status}`);
     }
 
-    const html = await response.text();
-    const parsed = parseGitHubContributionPage(html, year);
-    const normalized = normalizeGitHubData(parsed);
+    const data = await response.json();
+    const normalized = normalizeGitHubData(data, year);
+    if (requestId !== githubRequestId) return;
 
     githubTitle.innerHTML = `${formatContributionCount(normalized.total)} contributions in <span>${year}</span>`;
     renderGitHubHeatmapFromData(normalized.weeks);
+    githubHeatmap?.removeAttribute("aria-busy");
   } catch (error) {
-    githubTitle.innerHTML = `0 contributions in <span>${year}</span>`;
-    renderGitHubHeatmapFromData([]);
+    if (requestId !== githubRequestId) return;
+    console.error("Unable to load GitHub contributions:", error);
+    githubTitle.innerHTML = `Unable to load contributions in <span>${year}</span>`;
+    githubHeatmap?.removeAttribute("aria-busy");
   }
 };
 
-const githubYears = [2026, 2025, 2024, 2023];
+const githubYears = githubYearButtons.map(
+  (_, index) => new Date().getFullYear() - index,
+);
 if (githubYearButtons.length) {
-  githubYearButtons.forEach((button) => {
+  githubYearButtons.forEach((button, index) => {
+    const year = githubYears[index];
+    button.textContent = year;
     button.addEventListener("click", () => {
       const selectedYear = Number(button.textContent.trim());
       updateGitHubCard(selectedYear);
@@ -470,14 +426,15 @@ if (githubYearButtons.length) {
   });
 }
 
-if (githubMainYearButton) {
+if (githubMainYearButton && githubYears.length) {
+  githubMainYearButton.textContent = githubYears[0];
   githubMainYearButton.addEventListener("click", () => {
     const year = Number(githubMainYearButton.textContent.trim());
     updateGitHubCard(year);
   });
 }
 
-updateGitHubCard(githubYears[0]);
+if (githubYears.length) updateGitHubCard(githubYears[0]);
 const aboutImg = document.getElementById("about-img");
 
 function setHomeImage(theme) {

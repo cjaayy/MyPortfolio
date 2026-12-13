@@ -1091,6 +1091,10 @@ body.dark-theme .nav__logo-img--light {
   background: rgba(99, 241, 167, 1);
 }
 
+.skills__github-heatmap .skills__github-cell.is-empty {
+  visibility: hidden;
+}
+
 .skills__github-year-list {
   display: flex;
   flex-direction: column;
